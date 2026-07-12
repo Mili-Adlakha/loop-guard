@@ -111,7 +111,7 @@ flowchart TB
 ### Install
 
 ```bash
-git clone https://github.com/YOUR_ORG/loop-guard.git
+git clone https://github.com/Mili-Adlakha/loop-guard.git
 cd loop-guard
 uv sync
 cp .env.example .env
