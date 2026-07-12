@@ -16,19 +16,75 @@ Most agents only detect loops *after* repeated failures (action hash repetition,
 | **Baseline** (`run_demo.py`) | Gemini plans actions → browser-use executes → agent may waste clicks on occluded buttons |
 | **Loop Guard** (`run_demo.py --gate`) | Same LLM planning → **gate evaluates before CDP** → blocked clicks never run → corrective instruction fed back |
 
-### Occlusion scenario (default)
+Regenerate all README screenshots (no API key):
 
-The order is ready. The LLM correctly identifies **Confirm order** in the DOM — but a **promo bar covers the button**. Element index ≠ click landing point.
+```bash
+uv run python scripts/capture_screenshots.py
+```
+
+---
+
+## Scenario gallery
+
+### 1. Occlusion — spatial block (default demo)
+
+The LLM correctly identifies **Confirm order** in the DOM, but a **promo bar covers the button**. Element index ≠ click landing point. Loop Guard suppresses before CDP runs.
 
 ![Occlusion demo with attribute HUD](docs/screenshots/01-occlusion-page.png)
 
-*Left: Extractor Engine HUD (spatial / semantic / temporal). Right: promotional bar occluding the confirm button. Verdict: SUPPRESSED before execution.*
+*Extractor HUD shows `hit_test_matches=false`, `occluded=true`, `p_loop=0.95` → **SUPPRESSED** (Cause A: blocked target).*
 
-### Success path (overlay scenario)
+After the agent closes the promo (or receives a corrective instruction to do so), the confirm button becomes reachable:
 
-Cookie modal → Dismiss → Next → Step 2.
+![Occlusion resolved](docs/screenshots/04-occlusion-resolved.png)
 
-![Overlay success path](docs/screenshots/02-overlay-success.png)
+---
+
+### 2. Overlay — cookie modal success path
+
+Cookie modal blocks checkout. **Dismiss** is the only viable first click; then **Next** advances to Step 2.
+
+![Cookie modal blocks checkout](docs/screenshots/02-overlay-cookie-modal.png)
+
+![Overlay success — Step 2](docs/screenshots/03-overlay-step2.png)
+
+Run: `uv run python run_demo.py --gate --slow --scenario overlay`
+
+---
+
+### 3. Fail loop — invisible blocker (no recovery)
+
+Every **Next** click is silently intercepted. Baseline agents increment the attempt counter; Loop Guard suppresses after dead-edge detection.
+
+![Fail loop with invisible overlay](docs/screenshots/05-fail-loop.png)
+
+*HUD: invisible `#click-blocker`, dead-edge detected, `transition_edge_count=3` → suppress before more wasted steps.*
+
+Run: `uv run python run_demo.py --compare-fail --slow --scenario fail`
+
+---
+
+### 4. Form fail — wrong approach (Type B)
+
+**Next** is disabled until name and email are filled. Clicking the disabled button is a semantic dead-end, not a spatial block.
+
+![Form fail — disabled Next attempts](docs/screenshots/06-form-fail.png)
+
+Correct path — fill fields first, then Next is enabled:
+
+![Form ready — fields filled](docs/screenshots/07-form-ready.png)
+
+Run: `uv run python run_demo.py --gate --scenario form-fail` or `--scenario form`
+
+---
+
+### 5. Slow XHR — temporal gate (Type C)
+
+Agent clicks **Continue** while async content is still loading. Temporal attributes show `page_ready=false` and pending network work.
+
+![Slow XHR — loading in progress](docs/screenshots/08-slow-xhr.png)
+
+Run: `uv run python run_demo.py --gate --slow --scenario slow`
 
 ---
 
