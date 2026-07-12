@@ -2,10 +2,25 @@
 
 **Pre-execution loop prediction for AI browser agents** — a proof-of-concept built on [browser-use](https://github.com/browser-use/browser-use).
 
-Most agents only detect loops *after* repeated failures (action hash repetition, stagnation nudges). Loop Guard **scores the next planned action before it executes**, using browser-level signals the task LLM cannot see, and **suppresses** high-risk clicks before they touch the page.
+AI browser agents plan actions from what the **task LLM can see**: DOM text, element indices, and optional screenshots. They cannot see what the **browser engine knows** — compositor hit-test results, occlusion layers, pending network work, or whether an identical action already failed on this page state.
 
-> Research context: browser-native loop *prediction* (not detection).  
-> Attribution: Mili Adlakha, Samsung Research, Noida, India.
+That gap produces **silent loops**: the model picks the right element index, the click executes, nothing changes, and the agent retries the same action until step budget or reactive heuristics kick in.
+
+Loop Guard closes the gap by inserting a **pre-execution gate** between LLM planning and CDP execution. Each planned `click` / `input` is scored with browser-level signals and session transition history. High-risk actions are **suppressed before they touch the page**, and a typed corrective instruction is injected into the next LLM turn.
+
+> **Research context:** browser-native loop *prediction* (not post-hoc detection).  
+> **Attribution:** Mili Adlakha, Samsung Research, Noida, India.  
+> **Product framing:** Samsung Browser — evaluate before execute.
+
+### Prediction vs reactive detection
+
+| | Reactive loop detection (typical agents) | Loop Guard (this repo) |
+|---|------------------------------------------|-------------------------|
+| **When** | After action executes and state is re-read | Before CDP sends input events |
+| **Signal** | Repeated action hashes, stagnation nudges | Hit-test, occlusion, dead edges, page readiness |
+| **Cost** | Wasted clicks, API tokens, user time | One extractor pass per planned action |
+| **Recovery** | Generic "you seem stuck" prompts | Typed instructions (blocked overlay, wrong approach, loading, stale index) |
+| **browser-use default** | `loop_detection_enabled=True` | `LoopGuardAgent` sets it to `False` — gate replaces it |
 
 ---
 
@@ -90,68 +105,221 @@ Run: `uv run python run_demo.py --gate --slow --scenario slow`
 
 ## Architecture
 
+Loop Guard is a thin layer on top of browser-use. It does **not** replace the task LLM — it intercepts the action batch between `_get_next_action()` and `multi_act()`, evaluates each planned interaction, and either clears the batch for CDP or returns a corrective memory without executing anything.
+
+### System overview
+
 ```mermaid
 flowchart TB
-  subgraph task_layer [Task layer]
-    User[User task]
-    LLM[Gemini / task LLM]
+  subgraph perception [What the task LLM sees]
+    DOM[DOM + selector map]
+    SS[Screenshot optional]
+    Task[User task string]
   end
 
-  subgraph loop_guard [Loop Guard — this repo]
-    Planner[Action planner hook]
+  subgraph task_layer [Task layer]
+    LLM[Gemini / task LLM]
+    Plan[Structured action batch]
+  end
+
+  subgraph loop_guard [Loop Guard]
+    Hook[LoopGuardAgent._execute_actions]
+    Parse[Action parser]
     Extractor[Extractor Engine]
     Context[Context State Engine]
     Risk[Risk Intelligence Engine]
-    Gate{Pre-execution gate}
+    Gate{Pre-execution gate<br/>p_loop ≥ threshold?}
     Resolver[Convergence Resolver]
     HUD[Attribute HUD]
+    Log[Session JSONL log]
   end
 
-  subgraph browser_use [browser-use]
-    Agent[LoopGuardAgent]
-    CDP[CDP / Chromium]
+  subgraph browser_core [Browser signals POC via CDP]
+    Hit[elementFromPoint hit-test]
+    Bounds[Element bounds + visibility]
+    Ready[document.readyState]
+    Net[Pending network count]
   end
 
-  User --> LLM
-  LLM --> Planner
-  Planner --> Gate
+  subgraph browser_use [browser-use + Chromium]
+    State[BrowserStateSummary]
+    CDP[CDP input events]
+  end
+
+  Task --> LLM
+  DOM --> LLM
+  SS --> LLM
+  LLM --> Plan
+  Plan --> Hook
+  Hook --> Parse
+  Parse --> Extractor
+  State --> Extractor
+  CDP --> Hit
+  CDP --> Bounds
+  CDP --> Ready
+  CDP --> Net
+  Hit --> Extractor
+  Bounds --> Extractor
+  Ready --> Extractor
+  Net --> Extractor
+  State --> Context
   Extractor --> Risk
   Context --> Risk
-  Gate -->|p_loop low| CDP
-  Gate -->|p_loop high| Resolver
-  Resolver --> LLM
   Risk --> Gate
+  Gate -->|clear| CDP
+  Gate -->|suppress| Resolver
+  Resolver -->|corrective instruction| LLM
   Gate --> HUD
-  Agent --> Planner
-  CDP --> Extractor
-  CDP --> Context
+  Gate --> Log
+  CDP -->|post-action state| Context
 ```
 
-### Component map (patent-aligned blocks)
+### One agent step (sequence)
 
-| Module | Role |
-|--------|------|
-| `loop_guard/agent_hook.py` | `LoopGuardAgent` — intercepts `_execute_actions()` before CDP runs |
-| `loop_guard/extractor.py` | **Spatial** hit-test, bounds, occlusion; **temporal** readyState / network; **semantic** fingerprints |
-| `loop_guard/context_map.py` | Semantic nodes + action-labeled transition edges (dead-edge detection) |
-| `loop_guard/risk_engine.py` | Fuses feasibility + history into `p_loop` |
-| `loop_guard/gate.py` | Pre-execution gate — suppress or clear |
-| `loop_guard/resolver.py` | Typed corrective instructions (Blocked / Wrong approach / Temporary / Stale) |
-| `loop_guard/attribute_panel.py` | In-page HUD for live attribute inspection |
+```mermaid
+sequenceDiagram
+  participant User
+  participant LLM as Task LLM
+  participant Agent as LoopGuardAgent
+  participant Gate as LoopGuard
+  participant Ext as Extractor
+  participant Ctx as ContextMap
+  participant CDP as Chromium CDP
 
-### Control flow (one agent step)
+  User->>Agent: task
+  Agent->>CDP: capture BrowserStateSummary
+  Agent->>Ctx: observe_state (semantic fingerprint)
+  Agent->>LLM: page state + history
+  LLM->>Agent: planned actions [click index=3, ...]
 
+  Agent->>Gate: evaluate_batch(actions)
+  loop each planned click/input
+    Gate->>Ext: extract feasibility + attributes
+    Ext->>CDP: hit-test at element center
+    Ext->>Gate: spatial / temporal / semantic attrs
+    Gate->>Ctx: has_dead_edge(action_hash)?
+    Gate->>Gate: fuse → p_loop
+  end
+
+  alt p_loop ≥ 0.75
+    Gate->>Agent: suppress + corrective instruction
+    Agent->>LLM: next step sees [Loop Guard] memory
+    Note over CDP: No click sent — zero wasted interaction
+  else p_loop < 0.75
+    Gate->>Agent: cleared
+    Agent->>CDP: multi_act(actions)
+    CDP->>Agent: post-action state
+    Agent->>Ctx: record_transition(action_hash)
+  end
 ```
-1. browser-use builds page state (DOM, screenshot, selector map)
-2. Task LLM returns planned action(s)
-3. Loop Guard extracts spatial / semantic / temporal attributes
-4. Risk engine computes p_loop
-5. IF p_loop ≥ threshold → suppress, inject correction, skip CDP
-   ELSE → browser-use executes action via CDP
-6. Transition graph updated for history-based prediction on next step
+
+**Hook point:** `LoopGuardAgent._execute_actions()` in `loop_guard/agent_hook.py` — runs after the LLM returns `last_model_output.action`, before `multi_act()`.
+
+### Patent-aligned component map
+
+| Patent block | Module | Responsibility |
+|--------------|--------|----------------|
+| Action planner hook | `agent_hook.py` | Subclass browser-use `Agent`; disable reactive loop detection; gate batch |
+| Extractor Engine | `extractor.py` | Collect spatial, semantic, temporal attributes for a *planned* action |
+| Context State Engine | `context_map.py` | Semantic node fingerprints + action-labeled transition edges |
+| Risk Intelligence Engine | `risk_engine.py` + `gate.py` | Score feasibility + history → `p_loop`; threshold decision |
+| Pre-execution gate | `gate.py` | Suppress or clear; attach evidence and scores to verdict |
+| Convergence Resolver | `resolver.py` | Map error cause → agent-facing recovery instruction |
+| Attribute panel | `attribute_panel.py` | Live in-page HUD for demo / debugging |
+| Session audit | `session_log.py` | JSONL records with `"timing": "pre_execution"` |
+
+### Signal taxonomy (Extractor Engine)
+
+The task LLM receives flattened element indices. Loop Guard re-evaluates the **same planned action** against signals the LLM never gets:
+
+| Dimension | Signals collected | Example failure |
+|-----------|-------------------|-----------------|
+| **Spatial** | Target bounds, click centroid, `elementFromPoint` hit-test, occlusion flag, occluder label | Promo bar covers Confirm — index 3 is correct, click lands on `#promo-bar` |
+| **Semantic** | Page URL/title fingerprint, interactive element count, `action_hash`, dead-edge flag, transition count | Same `click\|1` from this node already returned to same node |
+| **Temporal** | `document.readyState`, `page_ready`, pending network request count | Continue clicked while XHR still in flight |
+
+All three feed the risk engine. Spatial mismatches dominate occlusion demos; history dominates fail-loop; temporal dominates slow-XHR.
+
+### Risk scoring (`p_loop`)
+
+For each gated action (`click`, `input` in Phase 1):
+
+1. **Feasibility score** `s_feasibility` — from structural browser evidence:
+
+   | Condition | Score | Cause |
+   |-----------|-------|-------|
+   | Invalid / stale index | 1.0 | D — Corrupted state |
+   | Not visible / zero bounds | 0.85 | A — Blocked |
+   | Occluded or hit-test mismatch | 0.95 | A — Blocked |
+   | Page loading / many pending requests | 0.7 | C — Temporary |
+   | Otherwise | 0.0 | — |
+
+2. **History score** `s_history` — from context map:
+
+   | Condition | Score | Cause |
+   |-----------|-------|-------|
+   | Dead edge: same action from this semantic node previously produced no progress | 0.9 | B — Wrong approach |
+   | Otherwise | 0.0 | — |
+
+3. **Fusion** (Phase 1 — no separate evaluator model yet):
+
+   ```
+   p_loop = min(1.0, w · max(s_feasibility, s_history) + (1−w) · max(s_feasibility, s_history))
+   ```
+
+   Default `w = 0.6` (`LoopGuardConfig.structural_weight`). Default threshold: **`p_loop ≥ 0.75` → suppress**.
+
+Verdicts include full evidence, attribute snapshot, and a corrective string for the next LLM step.
+
+### Error causes & corrective instructions
+
+| Cause | Name | When | Resolver tells the agent to… |
+|-------|------|------|------------------------------|
+| **A** | Blocked | Overlay / occlusion intercepts click | Dismiss or close the covering element first |
+| **B** | Wrong approach | Action feasible but dead transition edge | Try alternate control, fill fields, or keyboard nav |
+| **C** | Temporary | Page not ready / pending network | Wait, then re-evaluate |
+| **D** | Corrupted state | Stale or missing element index | Refresh browser state or navigate |
+
+### Context map (transition history)
+
+Each page state is hashed into a **semantic node** (URL + title + interactive element fingerprint). After a cleared action executes, Loop Guard records an **edge** `(from_node, action_hash) → to_node`.
+
+If `to_node == from_node`, the edge is **dead** — the action did not advance task progress. The next time the LLM plans the same `action_hash` from that node, `s_history` spikes and the gate suppresses early.
+
+This is how the fail-loop scenario stops repeated Next clicks without waiting for hash-repetition heuristics.
+
+### Integration surface
+
+```python
+from loop_guard.agent_hook import LoopGuardAgent
+from loop_guard.gate import LoopGuardConfig
+
+agent = LoopGuardAgent(
+    task="...",
+    llm=llm,
+    browser=browser,
+    loop_guard_config=LoopGuardConfig(
+        p_loop_threshold=0.75,
+        gate_click_input_only=True,
+        show_attribute_hud=True,
+    ),
+)
+# loop_detection_enabled=False is set automatically
+await agent.run()
 ```
 
-**Key differentiator:** step 5 runs *before* step 6. Reactive loop detectors run *after* step 6.
+Gate decisions are logged to `runs/<timestamp>/` as JSONL. The demo runner (`run_demo.py`) adds `demo_mode` panel output for live inspection.
+
+### POC vs production Samsung Browser
+
+| Signal | This POC (CDP stand-in) | Production target |
+|--------|-------------------------|-------------------|
+| Hit-test | `elementFromPoint` via Runtime | Compositor-accurate hit-test |
+| Occlusion | DOM geometry + point probe | Layer tree / z-order from browser core |
+| Network readiness | Pending request count heuristic | Engine-level request attribution |
+| Semantic graph | In-memory session map | Persistent fleet priors + embeddings (Phase 3–4) |
+
+The **control-flow invariant** is identical: *evaluate the planned action against browser truth before executing it.*
 
 ---
 
@@ -206,23 +374,22 @@ uv run pytest tests/ -v
 
 ---
 
-## Is the LLM really executing the steps?
+## How the demo runs end-to-end
 
-**Yes**, in `run_demo.py`:
+The visual demo uses a **real task LLM** (Gemini) and a **real browser** (Chromium via CDP). Loop Guard is not a scripted replay.
 
-1. **Gemini** (`gemini-3-flash-preview`) receives the task + browser state each step and returns structured actions (click, input, etc.).
-2. **browser-use** executes cleared actions through CDP.
-3. **Loop Guard** only blocks *before* CDP — it does not replace the LLM.
+| Step | Component | What happens |
+|------|-----------|--------------|
+| 1 | pytest-httpserver | Serves scenario HTML locally (occlusion, overlay, etc.) |
+| 2 | browser-use | Builds `BrowserStateSummary` — DOM, selector map, optional screenshot |
+| 3 | Gemini | Returns structured actions (`click`, `input`, …) for the task |
+| 4 | Loop Guard | Evaluates each action → suppress or clear |
+| 5 | CDP | Executes only cleared actions |
+| 6 | Context map | Records transition edges after successful execution |
 
-The initial `navigate` to a URL in the task is auto-added by browser-use when it detects a URL in the task string. Everything after that is LLM-planned unless suppressed by the gate.
+browser-use auto-adds an initial `navigate` when it finds a URL in the task string. Everything after that is LLM-planned unless the gate suppresses it.
 
-Gate decision logs are written to `runs/<timestamp>/` as JSONL with `"timing": "pre_execution"`.
-
----
-
-## CDP vs browser-core (POC note)
-
-This POC uses **CDP stand-ins** for browser-core signals (hit-test, occlusion, readyState). A production Samsung Browser integration would read compositor-accurate hit-test and engine-level network attribution directly. The control-flow property — **evaluate before execute** — is the same.
+Audit trail: `runs/<timestamp>/*.jsonl` with `"timing": "pre_execution"` on every verdict.
 
 ---
 
@@ -230,12 +397,20 @@ This POC uses **CDP stand-ins** for browser-core signals (hit-test, occlusion, r
 
 ```
 loop-guard/
-├── loop_guard/          # Core gate, extractor, context map, HUD
-├── scenarios/           # Local test pages (pytest-httpserver)
-├── tests/               # CI tests (mock LLM + real browser)
-├── docs/screenshots/    # README visuals
-├── run_demo.py          # Visual demo runner
-└── scripts/             # Screenshot capture for docs
+├── loop_guard/
+│   ├── agent_hook.py      # LoopGuardAgent — pre-execution hook
+│   ├── gate.py            # Gate + LoopGuardConfig
+│   ├── extractor.py       # Spatial / semantic / temporal extraction
+│   ├── context_map.py     # Semantic nodes + transition edges
+│   ├── risk_engine.py     # p_loop scoring
+│   ├── resolver.py        # Typed corrective instructions
+│   ├── attribute_panel.py # In-page HUD
+│   └── session_log.py     # JSONL audit log
+├── scenarios/             # Local test pages (pytest-httpserver)
+├── tests/                 # CI tests (mock LLM + real browser)
+├── docs/screenshots/      # README visuals
+├── run_demo.py            # Visual demo runner (--gate, --compare-fail)
+└── scripts/               # Screenshot capture for docs
 ```
 
 ---
